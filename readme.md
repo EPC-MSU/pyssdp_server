@@ -156,6 +156,8 @@ venv/bin/python3 main.py
 
 ## Автозапуск на Linux
 
+Скрипт `install.sh` определяет систему инициализации и настраивает соответствующий сервис: **systemd** (файл `pyssdp_server.service`) или **sysvinit** - классические LSB-скрипты в `/etc/init.d` (файл `pyssdp_server.init`).
+
 * проверьте, что в `config.ini` находится актуальная информация об устройстве и что все файлы HTTP-сервера в папке `webroot` являются актуальными
 
 * запустите скрипт `install.sh` из папки `scripts` установки сервера в систему и настройки автозапуска (требуются root права для изменения системных сервисов):
@@ -163,6 +165,10 @@ venv/bin/python3 main.py
 cd ./scripts
 sudo chmod +x install.sh
 sudo ./install.sh
+```
+Виртуальное окружение создаётся с помощью Python 3.6+. Нужный интерпретатор можно указать явно через переменную окружения `PYTHON`:
+```
+sudo PYTHON=/opt/python36/bin/python3 ./install.sh
 ```
 
 * для остановки и удаления сервера из системы выполните скрипт `uninstall.sh` из папки `scripts` (также требуются root права):
@@ -172,6 +178,8 @@ sudo chmod +x uninstall.sh
 sudo ./uninstall.sh
 ```
 
+#### systemd
+
 * для просмотра последних логов установленного сервиса можно использовать команду просмотра статуса:
 ```
 sudo systemctl status pyssdp_server.service
@@ -180,6 +188,20 @@ sudo systemctl status pyssdp_server.service
 ```
 journalctl -u pyssdp_server.service
 ```
+
+#### sysvinit
+
+* для просмотра статуса, запуска, остановки и перезапуска сервиса используется команда `service`:
+```
+sudo service pyssdp_server status
+sudo service pyssdp_server start
+sudo service pyssdp_server stop
+sudo service pyssdp_server restart
+```
+
+* если процесс сервера завершился (упал или не смог запуститься), он автоматически запускается заново через 30 секунд.
+
+* все сообщения сервера пишутся в файл `/var/log/pyssdp_server.log` (вместо журнала systemd), размер лога ограничен 5МБ.
 
 ## Примеры использования
 

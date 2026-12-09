@@ -1,0 +1,330 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          pyssdp_server
+# Required-Start:    $remote_fs $network
+# Required-Stop:     $remote_fs
+# Should-Stop:       $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: PySSDP Server - UPnP SSDP discovery server
+# Description:       Runs PySSDP Server (UPnP SSDP discovery server with a built-in HTTP server) as a system daemon and restarts it automatically if it exits. Log file: /var/log/pyssdp_server.log
+### END INIT INFO
+
+# SysV init (LSB) version of pyssdp_server.service, installed as /etc/init.d/pyssdp_server by scripts/install.sh
+#
+#   [Unit] After=network-online.target          -> Required-Start: $network in the header above
+#   WorkingDirectory=/usr/lib/pyssdp_server     -> cd in supervise()
+#   ExecStart=... venv/bin/python3 main.py      -> supervise()
+#   PATH=venv/bin:$PATH                         -> supervise()
+#   User=root                                   -> init scripts are run as root
+#   Restart=always, RestartSec=30               -> supervise(): the server process is started again after every exit
+#   [Install] WantedBy=multi-user.target        -> Default-Start: 2 3 4 5 and "update-rc.d pyssdp_server defaults"
+#   output to the systemd journal               -> LOG_FILE with a size limit, or FALLBACK_LOG
+#
+# The settings below can be changed in /etc/default/pyssdp_server, for example PYSSDP_OPTS="-v" for the verbose logging.
+
+# The script must not depend on the environment of the caller
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+NAME="pyssdp_server"
+DESC="PySSDP Server"
+SCRIPT="/etc/init.d/$NAME"
+INSTALL_DIR="/usr/lib/pyssdp_server"
+PYTHON="$INSTALL_DIR/venv/bin/python3"
+PIDFILE="/var/run/$NAME.pid"
+# Port of the built-in HTTP server (http_port in main.py), it is listened to only when the server is ready
+HTTP_PORT=5050
+# Seconds to wait before the server process is started again after it exited (RestartSec)
+RESTART_SEC=30
+# Seconds to wait for the server to become ready when the service is started
+START_TIMEOUT=15
+# Seconds a process has to terminate after SIGTERM before it gets SIGKILL
+STOP_TIMEOUT=30
+# The log of the service instead of the systemd journal
+LOG_FILE="/var/log/$NAME.log"
+# The log is written here when LOG_FILE can not be written
+FALLBACK_LOG="/run/$NAME.log"
+# Seconds to wait for LOG_FILE to become writable: its directory can be on a storage that is mounted
+# later during the boot than this service is started. 0 - do not wait
+LOG_WAIT=0
+# The log file is checked with this interval (seconds) and is copied to LOG_FILE.1 (the previous copy
+# is replaced) and emptied when it is larger than LOG_MAX_SIZE bytes
+LOG_CHECK_INTERVAL=3600
+LOG_MAX_SIZE=5242880
+
+[ -r "/etc/default/$NAME" ] && . "/etc/default/$NAME"
+
+. /lib/lsb/init-functions
+
+if [ ! -x "$PYTHON" ]; then
+	log_failure_msg "$DESC is not installed correctly: $PYTHON does not exist"
+	exit 5
+fi
+
+# The processes of the service are recognized by their command lines instead of the pid file:
+#   /bin/bash /etc/init.d/pyssdp_server supervise   - the supervisor, there is at most one of them
+#   /usr/lib/pyssdp_server/venv/bin/python3 main.py - the server process started by the supervisor
+#   /bin/bash /etc/init.d/pyssdp_server watch-log  - the log size check started by the supervisor
+pids_with_cmdline() {
+	pgrep -f "^$1( |\$)" 2>/dev/null
+}
+
+supervisor_pids() {
+	pids_with_cmdline "/bin/bash $SCRIPT supervise"
+}
+
+server_pids() {
+	pids_with_cmdline "$PYTHON main.py"
+}
+
+watcher_pids() {
+	pids_with_cmdline "/bin/bash $SCRIPT watch-log"
+}
+
+server_is_ready() {
+	port=$(printf '%04X' "$HTTP_PORT")
+	grep -q " 00000000:$port 00000000:0000 0A " /proc/net/tcp
+}
+
+log_is_writable() {
+	[ -w "$(dirname "$LOG_FILE")" ] && { [ ! -e "$LOG_FILE" ] || [ -w "$LOG_FILE" ]; }
+}
+
+# Names the file the messages of the server are written to
+log_hint() {
+	if log_is_writable; then echo "$LOG_FILE"; else echo "$FALLBACK_LOG (log file $LOG_FILE can not be written)"; fi
+}
+
+# Writes a line with the time to the log file
+log_line() {
+	printf '[%s] %s\n' "$(date '+%d/%m/%Y %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null
+}
+
+# Sends SIGTERM to the processes with the pids listed in $1 and waits up to $2 seconds for each of them
+# to exit; a process that is still alive after that gets SIGKILL
+terminate() {
+	for pid in $1; do
+		kill -TERM "$pid" 2>/dev/null
+		waited=0
+		while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$2" ]; do
+			sleep 1
+			waited=$((waited + 1))
+		done
+		kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+	done
+	return 0
+}
+
+# Keeps the size of the log file $1 limited (run in the background by supervise() as "watch-log"):
+# when the file is larger than LOG_MAX_SIZE bytes, it is copied to <file>.1 - the previous copy is
+# replaced - and emptied. The server keeps writing to the emptied file.
+watch_log_size() {
+	sleeper=
+	trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM INT HUP
+	while :; do
+		sleep "$LOG_CHECK_INTERVAL" &
+		sleeper=$!
+		wait "$sleeper"
+		sleeper=
+		size=$(stat -c %s "$1" 2>/dev/null) || continue
+		if [ "$size" -gt "$LOG_MAX_SIZE" ]; then
+			cp -p "$1" "$1.1"
+			: >"$1"
+			printf '[%s] Log file %s was larger than %s bytes: it is copied to %s.1 and emptied\n' \
+				"$(date '+%d/%m/%Y %H:%M:%S')" "$1" "$LOG_MAX_SIZE" "$1" >>"$1"
+		fi
+	done
+}
+
+# The background part of the service. It is started by do_start() with /bin/bash and replaces
+# "Restart=always" with "RestartSec=30": the server process is started again RESTART_SEC seconds
+# after it exited, whatever the reason was, until the service is stopped.
+# This function is run by bash, the rest of the script is run by sh.
+supervise() {
+	cd "$INSTALL_DIR" || exit 1
+	exec </dev/null
+
+	PATH="$INSTALL_DIR/venv/bin:$PATH"
+	export PATH
+	# the server writes its messages to the log without buffering
+	PYTHONUNBUFFERED=1
+	export PYTHONUNBUFFERED
+
+	# here the log is written to the output of the supervisor, which is the log file
+	log_line() {
+		printf '[%s] %s\n' "$(date '+%d/%m/%Y %H:%M:%S')" "$*"
+	}
+
+	# The log file can become writable later during the boot (see LOG_WAIT). Wait for it, but not for
+	# ever: the server must work even when its log can not be kept.
+	waited=0
+	while ! log_is_writable && [ "$waited" -lt "$LOG_WAIT" ]; do
+		mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+		sleep 1
+		waited=$((waited + 1))
+	done
+	# the log can contain the passwords of the network setting requests in the verbose mode,
+	# so it is readable by root only
+	umask 027
+	if log_is_writable; then
+		exec >>"$LOG_FILE" 2>&1
+		log_file="$LOG_FILE"
+	else
+		exec >>"$FALLBACK_LOG" 2>&1
+		log_file="$FALLBACK_LOG"
+		echo "$NAME: log file $LOG_FILE can not be written, the log is written to $FALLBACK_LOG" >/dev/console 2>/dev/null
+	fi
+	umask 022
+	log_line "Supervisor started (pid $$), log file: $log_file"
+
+	# the background process that keeps the size of the log limited, it is terminated together with the server
+	( trap - INT; exec /bin/bash "$SCRIPT" watch-log "$log_file" ) &
+
+	stopping=
+	on_stop_signal() {
+		stopping=1
+		# terminate what is running at the moment: the server process, the restart delay or the log size check
+		for pid in $(jobs -p); do
+			kill -TERM "$pid" 2>/dev/null
+		done
+	}
+	trap on_stop_signal TERM INT HUP
+	# the other signals must not kill the supervisor: the server process would stay without it
+	trap '' QUIT USR1 USR2 PIPE TSTP TTIN TTOU
+
+	while [ -z "$stopping" ]; do
+		# the subshell returns the default signal handling to the server process:
+		# a background process would ignore SIGINT and SIGQUIT
+		( trap - INT QUIT; exec "$PYTHON" main.py $PYSSDP_OPTS ) &
+		child=$!
+		log_line "Server process started (pid $child)"
+		wait "$child"
+		status=$?
+		if [ -n "$stopping" ]; then
+			# the wait was interrupted by the stop signal, wait for the actual termination
+			wait "$child" 2>/dev/null
+			break
+		fi
+		[ "$status" -gt 128 ] && status="$status (signal $((status - 128)))"
+		log_line "Server process $child exited with status $status, it will be started again in $RESTART_SEC seconds"
+		waited=0
+		while [ -z "$stopping" ] && [ "$waited" -lt "$RESTART_SEC" ]; do
+			sleep 1
+			waited=$((waited + 1))
+		done
+	done
+	log_line "Supervisor stopped (pid $$)"
+	# the service can also be stopped with a signal to the supervisor, so clean up the pid file here
+	[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"
+}
+
+# Returns 0 if the service has been started, 1 if it was already running, 2 if it could not be started
+do_start() {
+	if [ -n "$(supervisor_pids)" ]; then
+		return 1
+	fi
+
+	# The server process can be alive without its supervisor only if the supervisor was killed with SIGKILL.
+	# Such a process is not supervised any more, so it is replaced with a new one.
+	orphans="$(server_pids)"
+	if [ -n "$orphans" ]; then
+		log_line "Server process $(echo $orphans) was left without its supervisor and is terminated"
+		terminate "$orphans" "$STOP_TIMEOUT"
+	fi
+	terminate "$(watcher_pids)" "$STOP_TIMEOUT"
+
+	rm -f "$PIDFILE"
+	log_is_writable && ( umask 027; touch "$LOG_FILE" )
+
+	# The supervisor is the process the service consists of, so its pid is written to the pid file
+	start-stop-daemon --start --background --make-pidfile --pidfile "$PIDFILE" \
+		--exec /bin/bash -- "$SCRIPT" supervise || return 2
+	return 0
+}
+
+# Returns 0 if the service has been stopped, 1 if it was not running
+do_stop() {
+	was_running=1
+	# the supervisor terminates the server process itself before it exits
+	pids="$(supervisor_pids)"
+	[ -n "$pids" ] || was_running=0
+	terminate "$pids" "$STOP_TIMEOUT"
+	terminate "$(server_pids) $(watcher_pids)" "$STOP_TIMEOUT"
+	rm -f "$PIDFILE"
+	return $((1 - was_running))
+}
+
+start_service() {
+	log_daemon_msg "Starting $DESC" "$NAME"
+	do_start
+	ret=$?
+	case "$ret" in
+		0|1) log_end_msg 0 ;; # 1 - the service is already running
+		*) log_end_msg 1; return 1 ;;
+	esac
+
+	# Wait for the server to become ready and report if it did not: the supervisor keeps trying anyway.
+	# There is nothing to wait for while the supervisor is waiting for the log file (LOG_WAIT).
+	if log_is_writable; then
+		waited=0
+		while ! server_is_ready && [ "$waited" -lt "$START_TIMEOUT" ]; do
+			sleep 1
+			waited=$((waited + 1))
+		done
+		server_is_ready || log_warning_msg "$DESC is started but does not listen on port $HTTP_PORT yet, see $(log_hint)"
+	fi
+	return 0
+}
+
+stop_service() {
+	log_daemon_msg "Stopping $DESC" "$NAME"
+	do_stop
+	log_end_msg 0
+}
+
+case "$1" in
+	start)
+		start_service
+		;;
+	stop)
+		stop_service
+		;;
+	restart|force-reload)
+		stop_service
+		start_service
+		;;
+	status)
+		servers="$(server_pids)"
+		supervisors="$(supervisor_pids)"
+		if [ -n "$supervisors" ] && [ -n "$servers" ]; then
+			log_success_msg "$NAME is running (server pid: $(echo $servers))"
+			exit 0
+		fi
+		if [ -n "$supervisors" ]; then
+			log_success_msg "$NAME is running, but its server process is not running at the moment (see $(log_hint))"
+			exit 0
+		fi
+		if [ -n "$servers" ]; then
+			log_warning_msg "$NAME server process $(echo $servers) is running without its supervisor, restart the service"
+			exit 0
+		fi
+		if [ -e "$PIDFILE" ]; then
+			log_failure_msg "$NAME is not running, but its pid file $PIDFILE exists"
+			exit 1
+		fi
+		log_failure_msg "$NAME is not running"
+		exit 3
+		;;
+	supervise)
+		# internal action, the service is started with "start"
+		supervise
+		;;
+	watch-log)
+		# internal action, it is started by supervise()
+		watch_log_size "$2"
+		;;
+	*)
+		echo "Usage: $SCRIPT {start|stop|restart|force-reload|status}" >&2
+		exit 2
+		;;
+esac

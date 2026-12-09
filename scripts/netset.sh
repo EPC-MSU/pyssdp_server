@@ -281,79 +281,87 @@ function AddDynamicConfigNetplan ()
 
 # Functions for ifupdown (/etc/network/interfaces)
 
-# Write the complete new content of /etc/network/interfaces atomically.
-# $1 — the new block to append for the target interface (may be empty to just
-#      remove the interface without adding a new stanza).
-#
-# Atomicity strategy for bind-mount on a SINGLE FILE (not a directory):
-#
-#   When only /etc/network/interfaces (not the whole /etc/network/ directory)
-#   is bind-mounted from a RW partition onto a RO base FS, rename() cannot be
-#   used: rename() replaces the directory entry, which would detach the bind-
-#   mount from the new inode and leave the path pointing at whatever is under
-#   the RO layer.  We must write into the SAME inode.
-#
-#   Strategy: build the complete new content in memory, then perform a single
-#   truncate+write via one shell redirection.  The Linux VFS processes the
-#   O_TRUNC open and the subsequent write as two separate syscalls, so there
-#   is a brief window where the file is empty.  For files that fit in a single
-#   filesystem block (≤ 4096 bytes, which is always the case for a typical
-#   /etc/network/interfaces with lo + a few ethernet stanzas), the kernel
-#   writes the entire page in one operation once it is dirty, making the
-#   visible-on-disk window of the truncated state extremely short.
-#
-#   To minimise that window further:
-#   1. Build the full new content in RAM before opening the file.
-#   2. Use a single printf redirection (one open+write+close sequence).
-#   3. Call sync immediately after close to flush to the block device.
-#
-#   This is the best achievable atomicity without kernel-level support
-#   (O_ATOMIC does not exist in mainline Linux).
-function RemoveIfaceConfig ()
+# Replace only the target IPv4 stanza, preserving its hardware address.
+# Write into the existing inode for systems that bind-mount this file.
+function UpdateIfaceConfig ()
 {
-  local new_block="${1:-}"
-  [ -f /etc/network/interfaces ] || return
-
   local target="/etc/network/interfaces"
+  local effective_gateway
+  effective_gateway=$(perl -e '
+    use strict;
+    use warnings;
+    use Fcntl qw(LOCK_EX);
+    use IO::Handle;
 
-  # Build entire new file content in memory BEFORE opening the target.
-  # Sentinel "X" prevents $() from stripping trailing newlines.
-  local new_content
-  new_content=$(IFACE="${interface}" perl -0777 -pe '
-    my $iface = $ENV{IFACE};
-    # Remove "auto <iface>" and "allow-hotplug <iface>" lines
-    s/^(?:auto|allow-hotplug) \Q$iface\E\n//mg;
-    # Remove "iface <iface> ..." line and following indented parameter lines
-    s/^iface \Q$iface\E\b[^\n]*\n(?:[ \t]+\S[^\n]*\n)*//mg;
-    # Ensure loopback interface is present
-    if (!/^iface lo inet loopback/m) {
-      my $lo = "auto lo\niface lo inet loopback\n";
-      $_ = /\S/ ? "$lo\n$_" : $lo;
+    my ($path, $iface, $dhcp, $address, $netmask, $gateway) = @ARGV;
+    open my $file, "+<", $path or die "Cannot open $path: $!\n";
+    flock $file, LOCK_EX or die "Cannot lock $path: $!\n";
+
+    my $original = "";
+    while (1) {
+      my $bytes = read $file, my $chunk, 8192;
+      defined $bytes or die "Cannot read $path: $!\n";
+      last unless $bytes;
+      $original .= $chunk;
     }
-    # Collapse multiple blank lines into one
-    s/\n{3,}/\n\n/g;
-    # Remove leading and trailing blank lines
-    s/\A\n+//;
-    s/\n+\z/\n/;
-  ' "${target}"; printf 'X')
 
-  # Single open+write+close into the existing inode (bind-mount preserved).
-  # Content is fully assembled in memory — the file is open for the shortest
-  # possible time before sync flushes it to the block device.
-  printf '%s' "${new_content%X}${new_block}" > "${target}"
-  sync
-}
+    my (@output, $position, $in_target, $activated, $loopback, $hwaddress, $old_gateway);
+    # Treat backslash-continued lines as one directive or option.
+    for my $line (split /(?<=\n)(?<!\\\n)(?<!\\\r\n)/, $original) {
+      my $logical = $line;
+      $logical =~ s/\\\r?\n//g;
+      if ($logical =~ /^\h*(iface|auto|allow-[\w-]+|mapping|source(?:-directory)?)(?:\s|$)/) {
+        my $directive = $1;
+        $in_target = $directive eq "iface" && $logical =~ /^\h*iface\h+\Q$iface\E\h+inet\h+/;
+        if ($in_target) {
+          $position //= scalar @output;
+          next;
+        }
+        if ($directive =~ /^(?:auto|allow-auto|allow-hotplug)$/) {
+          my @names = split " ", $logical;
+          shift @names;
+          $activated ||= grep { $_ eq $iface } @names;
+        }
+        $loopback ||= $logical =~ /^\h*iface\h+lo\h+inet\h+loopback(?:\s|$)/;
+      }
+      if ($in_target && $logical =~ /^\h*[^\s#]/) {
+        $hwaddress //= "    $1\n" if $logical =~ /^\h*(hwaddress\h+[^\r\n]+)/;
+        $old_gateway //= $1 if $logical =~ /^\h*gateway\h+(\S+)/;
+        next;
+      }
+      push @output, $line;
+    }
 
-# Detect the activation keyword currently used for $interface in interfaces file.
-# Returns "auto" if not found (safe default).
-function GetIfaceActivationKeyword ()
-{
-  [ -f /etc/network/interfaces ] || { echo "auto"; return; }
-  local keyword
-  keyword=$(perl -ne '
-    if (/^(auto|allow-hotplug)\s+\Q'"${interface}"'\E(?:\s|$)/) { print $1; exit }
-  ' /etc/network/interfaces)
-  echo "${keyword:-auto}"
+    my $method = $dhcp eq "1" ? "dhcp" : "static";
+    my $stanza = $activated ? "" : "auto $iface\n";
+    $stanza .= "iface $iface inet $method\n";
+    if ($method eq "static") {
+      $gateway = $old_gateway // "" unless length $gateway;
+      $stanza .= "    address $address\n    netmask $netmask\n";
+      $stanza .= "    gateway $gateway\n" if length $gateway;
+    }
+    $stanza .= $hwaddress // "";
+
+    if (!defined $position) {
+      $stanza = "\n$stanza" if @output && $output[-1] !~ /^\s*$/;
+      $output[-1] .= "\n" if @output && $output[-1] !~ /\n\z/;
+      $position = scalar @output;
+    }
+    splice @output, $position, 0, $stanza;
+    my $updated = join "", @output;
+    $updated = "auto lo\niface lo inet loopback\n\n$updated" unless $loopback;
+
+    if ($updated ne $original) {
+      seek $file, 0, 0 or die "Cannot seek $path: $!\n";
+      print {$file} $updated or die "Cannot write $path: $!\n";
+      $file->flush or die "Cannot flush $path: $!\n";
+      truncate $file, length $updated or die "Cannot truncate $path: $!\n";
+      $file->sync or die "Cannot sync $path: $!\n";
+    }
+    close $file or die "Cannot close $path: $!\n";
+    print $gateway;
+  ' -- "${target}" "${interface}" "${dhcp}" "${ipv4:-}" "${netmask:-}" "${gateway:-}") || return 1
+  gateway="${effective_gateway}"
 }
 
 function RestartIfupdown ()
@@ -375,62 +383,6 @@ function RestartIfupdown ()
   fi
 }
 
-function AddStaticConfigIfupdown ()
-{
-  # Preserve existing gateway if --gateway is empty
-  if [[ -z "${gateway}" ]] && [ -f /etc/network/interfaces ]; then
-    gateway=$(perl -ne '
-      our $found //= 0;
-      if (/^iface \Q'"${interface}"'\E\b/) { $found = 1 }
-      elsif ($found && /^\s+gateway\s+(\S+)/) { print $1; exit }
-      elsif ($found && /^(auto|allow-hotplug|iface|source|mapping|allow-auto)\b/) { exit }
-    ' /etc/network/interfaces)
-  fi
-
-  # Preserve existing activation keyword (auto / allow-hotplug)
-  local activation_keyword
-  activation_keyword=$(GetIfaceActivationKeyword)
-
-  # Build the new interface block entirely in memory first, then write it
-  # together with the stripped file content in one atomic rename operation.
-  local new_block
-  new_block="
-${activation_keyword} ${interface}
-iface ${interface} inet static
-    address ${ipv4}
-    netmask ${netmask}"
-  if [[ -n "${gateway}" ]]; then
-    new_block="${new_block}
-    gateway ${gateway}"
-  fi
-  new_block="${new_block}
-"
-
-  # RemoveIfaceConfig writes old-content-without-stanza + new_block via
-  # tmpfile + rename (atomic) and calls sync.
-  RemoveIfaceConfig "${new_block}"
-
-  RestartIfupdown
-}
-
-function AddDynamicConfigIfupdown ()
-{
-  # Preserve existing activation keyword (auto / allow-hotplug)
-  local activation_keyword
-  activation_keyword=$(GetIfaceActivationKeyword)
-
-  # Build the new interface block in memory, then write atomically via rename.
-  local new_block
-  new_block="
-${activation_keyword} ${interface}
-iface ${interface} inet dhcp
-"
-
-  RemoveIfaceConfig "${new_block}"
-
-  RestartIfupdown
-}
-
 # Detect configuration method
 DetectConfigMethod
 
@@ -444,17 +396,18 @@ DetectConfigMethod
 # interface via networkd — SetStaticIP is NOT called to avoid a race with
 # the asynchronous networkd apply.
 #
-# For ifupdown: RestartIfupdown (called inside Add*Config*) brings the
-# interface up. SetStaticIP is called additionally to apply the address
+# For ifupdown: RestartIfupdown brings the interface up. SetStaticIP is
+# called additionally to apply the static address
 # immediately in the current runtime session without waiting for ifup.
 if [[ "${dhcp}" == "1" ]]
   then
     # 1. Persist config first — safe on reboot even if power is lost mid-apply
-    # 2. netplan apply / RestartIfupdown (called inside Add*Config*) activates DHCP
+    # 2. netplan apply / RestartIfupdown activates DHCP
     if [[ "${CONFIG_METHOD}" == "netplan" ]]; then
       AddDynamicConfigNetplan
     elif [[ "${CONFIG_METHOD}" == "ifupdown" ]]; then
-      AddDynamicConfigIfupdown
+      UpdateIfaceConfig || exit 1
+      RestartIfupdown
     fi
   else
     if [[ "${dhcp}" == "0" ]]
@@ -465,7 +418,8 @@ if [[ "${dhcp}" == "1" ]]
           # netplan apply handles the live apply; SetStaticIP would race with networkd
           AddStaticConfigNetplan
         elif [[ "${CONFIG_METHOD}" == "ifupdown" ]]; then
-          AddStaticConfigIfupdown
+          UpdateIfaceConfig || exit 1
+          RestartIfupdown
           # 2. Apply immediately in the current runtime session
           SetStaticIP
         fi
